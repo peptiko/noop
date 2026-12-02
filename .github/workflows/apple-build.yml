@@ -1,0 +1,144 @@
+# Apple-only build for this copy of NOOP: a universal macOS NOOP.app and an unsigned iOS .ipa.
+#
+# No secrets, no Apple identity, no version bump. Both artifacts are attached to the workflow run and
+# to a rolling `apple-latest` prerelease in this repository, replaced on every run.
+#
+#   macOS: unzip, move NOOP.app to /Applications, then run
+#          xattr -dr com.apple.quarantine /Applications/NOOP.app   (ad-hoc signed, not notarized)
+#   iOS:   sideload the .ipa with AltStore / SideStore / Sideloadly, which re-sign it with your Apple ID.
+#
+# Build steps mirror the upstream fork-release.yml macOS and iOS legs.
+name: Apple build (macOS + iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'Strand/**'
+      - 'StrandiOS/**'
+      - 'StrandiOSShared/**'
+      - 'StrandiOSWidgets/**'
+      - 'NOOPWatch/**'
+      - 'NOOPWatchComplications/**'
+      - 'Packages/**'
+      - 'Config/**'
+      - 'project.yml'
+      - 'Tools/prepare-ios-sideload-app.sh'
+      - '.github/workflows/apple-build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Read app version
+        id: v
+        run: |
+          VER=$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)"/\1/p' project.yml | head -1)
+          test -n "$VER" || { echo "::error::MARKETING_VERSION not found in project.yml"; exit 1; }
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build NOOP.app (macOS, unsigned, universal, Release)
+        run: >-
+          xcodebuild -scheme Strand -configuration Release
+          -destination 'generic/platform=macOS' ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO
+          -derivedDataPath build/dd
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          build
+      - name: Verify universal binary
+        run: |
+          APP=$(find build/dd/Build/Products -maxdepth 3 -name '*.app' -type d | head -1)
+          EXE=$(find "$APP/Contents/MacOS" -maxdepth 1 -type f ! -name '*.dylib' | head -1)
+          echo "archs: $(lipo -archs "$EXE")"
+          { lipo -archs "$EXE" | grep -qw x86_64 && lipo -archs "$EXE" | grep -qw arm64; } \
+            || { echo "::error::macOS binary is not universal (expected x86_64 + arm64)"; exit 1; }
+      - name: Ad-hoc sign + zip
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          APP=$(find build/dd/Build/Products -maxdepth 3 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo ".app not found"; exit 1; }
+          # Ad-hoc signature gives the bundle a stable code identity so macOS can grant Bluetooth (upstream #429).
+          codesign --force --deep --sign - "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -Ei 'identifier|signature|flags' || true
+          ditto -c -k --keepParent "$APP" "NOOP-macos-v${VER}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOOP-macos
+          path: NOOP-macos-v*.zip
+          if-no-files-found: error
+
+  ios:
+    # iOS 26 Liquid Glass (glassEffect) needs the iOS 26 SDK, so Xcode 26, so macos-26.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Read app version
+        id: v
+        run: |
+          VER=$(sed -n 's/^ *MARKETING_VERSION: *"\(.*\)"/\1/p' project.yml | head -1)
+          test -n "$VER" || { echo "::error::MARKETING_VERSION not found in project.yml"; exit 1; }
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build NOOPiOS for device (unsigned, Release)
+        run: >-
+          xcodebuild -scheme NOOPiOS -configuration Release -destination 'generic/platform=iOS'
+          -derivedDataPath build/dd
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          build
+      - name: Package sideload .ipa
+        env:
+          VER: ${{ steps.v.outputs.ver }}
+        run: |
+          APP=$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo ".app (iphoneos) not found"; exit 1; }
+          rm -rf "$APP/Watch"
+          # Keep NOOPWidgets.appex: it renders the Home/Lock-Screen widgets and the Live Activity.
+          test -d "$APP/PlugIns/NOOPWidgets.appex" || { echo "NOOPWidgets.appex missing from iOS build"; exit 1; }
+          Tools/prepare-ios-sideload-app.sh "$APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qr "NOOP-ios-unsigned-v${VER}.ipa" Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOOP-ios
+          path: NOOP-ios-unsigned-v*.ipa
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish rolling apple-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          gh release delete apple-latest --repo "$REPO" --cleanup-tag --yes 2>/dev/null || true
+          gh release create apple-latest dist/* --repo "$REPO" --target "$SHA" --prerelease \
+            --title "Apple build (latest)" \
+            --notes "Built from ${SHA}. macOS: unzip, move NOOP.app to /Applications, run \`xattr -dr com.apple.quarantine /Applications/NOOP.app\`. iOS: sideload the .ipa with AltStore / SideStore / Sideloadly."
