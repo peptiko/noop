@@ -121,7 +121,10 @@ jobs:
           if-no-files-found: error
 
   publish:
+    # Publish whichever platform built. A platform that failed this run (for example, no macOS runner
+    # was available) keeps its previous asset on the release instead of losing it.
     needs: [macos, ios]
+    if: ${{ !cancelled() && (needs.macos.result == 'success' || needs.ios.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,15 +133,31 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Publish rolling apple-latest prerelease
+      - name: Update rolling apple-latest prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          MACOS: ${{ needs.macos.result }}
+          IOS: ${{ needs.ios.result }}
         run: |
           set -euo pipefail
           ls -la dist
-          gh release delete apple-latest --repo "$REPO" --cleanup-tag --yes 2>/dev/null || true
-          gh release create apple-latest dist/* --repo "$REPO" --target "$SHA" --prerelease \
-            --title "Apple build (latest)" \
-            --notes "Built from ${SHA}. macOS: unzip, move NOOP.app to /Applications, run \`xattr -dr com.apple.quarantine /Applications/NOOP.app\`. iOS: sideload the .ipa with AltStore / SideStore / Sideloadly."
+          if ! gh release view apple-latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release create apple-latest --repo "$REPO" --target "$SHA" --prerelease \
+              --title "Apple build (latest)" --notes "Creating..."
+          fi
+          # Replace only the platforms built in this run.
+          for prefix in NOOP-macos- NOOP-ios-unsigned-; do
+            ls dist/${prefix}* >/dev/null 2>&1 || continue
+            gh release view apple-latest --repo "$REPO" --json assets --jq '.assets[].name' \
+              | grep "^${prefix}" | while read -r old; do
+                  gh release delete-asset apple-latest "$old" --repo "$REPO" --yes
+                done
+            gh release upload apple-latest dist/${prefix}* --repo "$REPO" --clobber
+          done
+          NOTES="Latest run: ${SHA} (macOS: ${MACOS}, iOS: ${IOS}). A platform that did not succeed keeps its previous file.
+
+          - macOS: unzip, move NOOP.app to /Applications, run \`xattr -dr com.apple.quarantine /Applications/NOOP.app\`.
+          - iOS: sideload the .ipa with AltStore / SideStore / Sideloadly."
+          gh release edit apple-latest --repo "$REPO" --notes "$NOTES"
