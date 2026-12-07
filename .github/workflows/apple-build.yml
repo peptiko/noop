@@ -150,10 +150,11 @@ jobs:
           # Replace only the platforms built in this run.
           for prefix in NOOP-macos- NOOP-ios-unsigned-; do
             ls dist/${prefix}* >/dev/null 2>&1 || continue
-            gh release view apple-latest --repo "$REPO" --json assets --jq '.assets[].name' \
-              | grep "^${prefix}" | while read -r old; do
-                  gh release delete-asset apple-latest "$old" --repo "$REPO" --yes
-                done
+            # jq select, not grep: grep exits 1 on no match, which aborts the step under pipefail.
+            for old in $(gh release view apple-latest --repo "$REPO" --json assets \
+                           --jq ".assets[].name | select(startswith(\"${prefix}\"))"); do
+              gh release delete-asset apple-latest "$old" --repo "$REPO" --yes
+            done
             gh release upload apple-latest dist/${prefix}* --repo "$REPO" --clobber
           done
           NOTES="Latest run: ${SHA} (macOS: ${MACOS}, iOS: ${IOS}). A platform that did not succeed keeps its previous file.
